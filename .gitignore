@@ -1,0 +1,19 @@
+.venv/
+venv/
+.env_gpu
+catboost_info/
+logdir/
+output/
+output_best/
+output_optuna/
+__pycache__/
+*.pyc
+# Resultados e artefatos gerados
+/results/
+/output/
+/*.log
+*.keras
+*.pt
+*.pth
+*.db
+/output_optuna_*/
