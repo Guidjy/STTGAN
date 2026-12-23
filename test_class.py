@@ -125,14 +125,20 @@ _DISPLAY_NAMES = {
     "flexmatch": "FlexMatch",
     "c3_match": "C3-Match",
 }
-SOURCE_VARIANTS = {
-    method: {
-        "display_name": display_name,
-        "synthetic_dir": DATASET_CONFIG["synthetic_root"] / method,
-        "output_dir": OUTPUT_BASE_DIR / method,
+def build_source_variants(synthetic_root, output_root):
+    return {
+        method: {
+            "display_name": display_name,
+            "synthetic_dir": Path(synthetic_root) / method,
+            "output_dir": Path(output_root) / method,
+        }
+        for method, display_name in _DISPLAY_NAMES.items()
     }
-    for method, display_name in _DISPLAY_NAMES.items()
-}
+
+
+SOURCE_VARIANTS = build_source_variants(
+    DATASET_CONFIG["synthetic_root"], OUTPUT_BASE_DIR
+)
 
 RESULT_COLUMNS = [
     "Classificador",
@@ -1678,11 +1684,35 @@ def parse_args():
         default=42,
         help="Semente inicial; cada repetição usa seed + índice da execução.",
     )
+    parser.add_argument(
+        "--synthetic-root",
+        type=Path,
+        default=None,
+        help=(
+            "Folder with <method>/synthetic_data_<pct>.csv, e.g. the "
+            "--output-dir given to train_optuna.py "
+            f"(default: {DATASET_CONFIG['synthetic_root']})."
+        ),
+    )
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=None,
+        help=f"Folder for the results (default: {OUTPUT_BASE_DIR}).",
+    )
     return parser.parse_args()
 
 
 def main():
+    global OUTPUT_BASE_DIR, SOURCE_VARIANTS
     args = parse_args()
+    if args.synthetic_root is not None or args.output_root is not None:
+        if args.output_root is not None:
+            OUTPUT_BASE_DIR = args.output_root
+        SOURCE_VARIANTS = build_source_variants(
+            args.synthetic_root or DATASET_CONFIG["synthetic_root"],
+            OUTPUT_BASE_DIR,
+        )
     if args.repetitions < 1:
         raise ValueError("--repetitions deve ser maior ou igual a 1.")
     if args.repetitions == 1:

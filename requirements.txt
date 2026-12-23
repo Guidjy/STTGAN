@@ -1,0 +1,32 @@
+# Requires Python 3.12 (see README). TensorFlow has no wheels for Python 3.15,
+# so `pip install` fails with "No matching distribution found for tensorflow" there.
+#   sudo dnf install python3.12
+#   python3.12 -m venv .venv && source .venv/bin/activate
+#   pip install -r requirements.txt
+
+# CPU-only PyTorch (avoids several GB of NVIDIA CUDA packages).
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# GAN model (tgan/)
+numpy>=2.0,<3.0
+pandas>=2.2,<3
+scipy>=1.14
+scikit-learn>=1.4
+tensorflow>=2.16
+matplotlib>=3.8
+
+# Hyperparameter search, classifiers and evaluation
+optuna>=4.0,<5
+catboost
+rich>=13.0,<15
+seaborn
+
+# FT-Transformer evaluation (test_class_trans.py)
+torch
+rtdl_revisiting_models==0.0.2
+
+# Feature selection (preprocess/boruta_analysis.py)
+boruta
+
+# Tests
+pytest>=8.0

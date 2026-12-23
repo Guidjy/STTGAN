@@ -2,12 +2,16 @@
 
 import argparse
 import gc
+import hashlib
 import json
 import logging
 import os
+import platform
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
@@ -69,7 +73,9 @@ logger.setLevel(logging.WARNING)
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 logging.getLogger("tgan.model").setLevel(logging.ERROR)
 
-SEED = 42
+# Set via --seed; passed to the per-scenario child processes through this env var.
+SEED_ENV_VAR = "STTGAN_SEED"
+SEED = int(os.getenv(SEED_ENV_VAR, "42"))
 np.random.seed(SEED)
 tf.random.set_seed(SEED)
 
@@ -148,10 +154,17 @@ BASIC_LABEL_PERCENTAGES = list(range(10, 101, 10))
 DATA_DIR = PROJECT_ROOT / "data" / DATASET_CONFIG["data_subdir"]
 VALIDATION_PATH = DATA_DIR / f"{DATASET_FILE_PREFIX}_validation.csv"
 TEST_PATH = DATA_DIR / f"{DATASET_FILE_PREFIX}_test.csv"
-OPTUNA_ROOT = PROJECT_ROOT / f"output_optuna_{DATASET_NAME}"
-RESULTS_ROOT = PROJECT_ROOT / "output" / "results"
-if DATASET_CONFIG["results_subdir"]:
-    RESULTS_ROOT = RESULTS_ROOT / DATASET_CONFIG["results_subdir"]
+# Set via --output-dir; passed to the per-scenario child processes through this env var.
+OUTPUT_DIR_ENV_VAR = "STTGAN_OUTPUT_DIR"
+OUTPUT_DIR_OVERRIDE = os.getenv(OUTPUT_DIR_ENV_VAR) or None
+if OUTPUT_DIR_OVERRIDE:
+    RESULTS_ROOT = Path(OUTPUT_DIR_OVERRIDE).resolve()
+    OPTUNA_ROOT = RESULTS_ROOT / "optuna_work"
+else:
+    OPTUNA_ROOT = PROJECT_ROOT / f"output_optuna_{DATASET_NAME}"
+    RESULTS_ROOT = PROJECT_ROOT / "output" / "results"
+    if DATASET_CONFIG["results_subdir"]:
+        RESULTS_ROOT = RESULTS_ROOT / DATASET_CONFIG["results_subdir"]
 
 N_TRIALS = 50
 N_JOBS = 1
@@ -2887,6 +2900,7 @@ def export_best_trial(
             },
         },
         "hyperparameters": best_trial.params,
+        "seed": SEED,
         "train_path": str(context.train_path),
         "validation_path": str(context.validation_path),
         "test_path_reserved": str(TEST_PATH),
@@ -3115,6 +3129,26 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help=(
+            "Random seed for the GAN, the Optuna sampler and the validation "
+            f"classifiers (default: ${SEED_ENV_VAR} or 42)."
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Write everything (synthetic CSV, best hyperparameters, Optuna "
+            "working files and a provenance/ folder with the git commit, "
+            "package versions and the real data used) into this folder "
+            "instead of output/results and output_optuna_<dataset>."
+        ),
+    )
+    parser.add_argument(
         "--isolated-scenario",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -3139,6 +3173,58 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def write_provenance(
+    output_dir: Path, run_name: str, label_percentages: list[int]
+) -> None:
+    """Record what is needed to reproduce the classifier results from this run."""
+    provenance_dir = output_dir / "provenance" / run_name
+    data_copy_dir = provenance_dir / "data"
+    data_copy_dir.mkdir(parents=True, exist_ok=True)
+
+    def run(command: list[str]) -> str:
+        try:
+            return subprocess.run(
+                command, cwd=PROJECT_ROOT, capture_output=True, text=True, check=False
+            ).stdout
+        except OSError as error:
+            return f"<failed to run {command[0]}: {error}>"
+
+    (provenance_dir / "pip_freeze.txt").write_text(
+        run([sys.executable, "-m", "pip", "freeze"]), encoding="utf-8"
+    )
+    (provenance_dir / "git_status.txt").write_text(
+        run(["git", "status", "--short"]), encoding="utf-8"
+    )
+    (provenance_dir / "uncommitted_changes.patch").write_text(
+        run(["git", "diff", "HEAD"]), encoding="utf-8"
+    )
+
+    data_files = [VALIDATION_PATH, TEST_PATH] + [
+        DATA_DIR / f"{DATASET_FILE_PREFIX}_train_{pct}.csv"
+        for pct in label_percentages
+    ]
+    data_hashes = {}
+    for path in data_files:
+        if path.exists():
+            shutil.copy2(path, data_copy_dir / path.name)
+            data_hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    run_info = {
+        "date": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "command": [Path(sys.argv[0]).name, *sys.argv[1:]],
+        "seed": SEED,
+        "dataset": DATASET_NAME,
+        "git_commit": run(["git", "rev-parse", "HEAD"]).strip() or None,
+        "python": sys.version,
+        "platform": platform.platform(),
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "data_sha256": data_hashes,
+    }
+    (provenance_dir / "run_info.json").write_text(
+        json.dumps(run_info, indent=2), encoding="utf-8"
+    )
+
+
 def run_isolated_scenario(method: str, labeled_percentage: int) -> dict:
     command = [
         sys.executable,
@@ -3149,7 +3235,10 @@ def run_isolated_scenario(method: str, labeled_percentage: int) -> dict:
         "--run-label-pct",
         str(labeled_percentage),
     ]
-    completed = subprocess.run(command, check=False)
+    child_env = {**os.environ, SEED_ENV_VAR: str(SEED)}
+    if OUTPUT_DIR_OVERRIDE:
+        child_env[OUTPUT_DIR_ENV_VAR] = OUTPUT_DIR_OVERRIDE
+    completed = subprocess.run(command, check=False, env=child_env)
     if completed.returncode != 0:
         return {
             "method": method,
@@ -3171,6 +3260,33 @@ def run_isolated_scenario(method: str, labeled_percentage: int) -> dict:
 
 def main() -> int:
     args = parse_args()
+    requested_seed = getattr(args, "seed", None)
+    requested_output = getattr(args, "output_dir", None)
+    restart_env = {}
+    if requested_seed is not None and requested_seed != SEED:
+        restart_env[SEED_ENV_VAR] = str(requested_seed)
+    if requested_output is not None and (
+        OUTPUT_DIR_OVERRIDE is None
+        or requested_output.resolve() != Path(OUTPUT_DIR_OVERRIDE).resolve()
+    ):
+        restart_env[OUTPUT_DIR_ENV_VAR] = str(requested_output.resolve())
+    if restart_env:
+        # SEED and the output paths are read at import time (global RNGs,
+        # function defaults), so restart the process with them in the environment.
+        os.execve(
+            sys.executable,
+            [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+            {**os.environ, **restart_env},
+        )
+    if OUTPUT_DIR_OVERRIDE and not args.isolated_scenario:
+        run_name = (
+            "basic" if args.basic else (args.method or f"from_{args.start_method}")
+        ) + (f"_{args.label_pct}" if args.label_pct is not None else "_all")
+        write_provenance(
+            RESULTS_ROOT,
+            run_name,
+            [args.label_pct] if args.label_pct is not None else LABEL_PERCENTAGES,
+        )
     batch_results = []
     if args.audit_candidate:
         if args.method != "c3_match" or args.label_pct is None:

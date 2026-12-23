@@ -17,3 +17,5 @@ __pycache__/
 *.pth
 *.db
 /output_optuna_*/
+
+*.pdf
